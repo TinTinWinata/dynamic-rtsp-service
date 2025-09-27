@@ -1,0 +1,28 @@
+version: '3.8'
+
+services:
+  rtsp-service:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: rtsp-service
+    ports:
+      - "8000:8000"
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - ./videos:/app/videos
+      - ./tmp:/tmp
+    environment:
+      - PYTHONUNBUFFERED=1
+      - PYTHONDONTWRITEBYTECODE=1
+    restart: unless-stopped
+
+    # Ensure the container has proper permissions for Docker socket
+    privileged: true
+
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 40s
