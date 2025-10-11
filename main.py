@@ -3,12 +3,16 @@ import docker
 import socket
 import os
 import time
-import glob
 import shutil
-from typing import Dict, List, Union, Any
+from typing import Dict, Any
 from datetime import datetime
+from dotenv import load_dotenv
 
-SERVER_IP = '192.168.77.30'
+# Load environment variables from .env file
+load_dotenv()
+
+# Get SERVER_IP from environment variable, default to localhost
+SERVER_IP = os.getenv('SERVER_IP', 'localhost')
 
 app = FastAPI(
     title="RTSP Service API",
@@ -185,12 +189,9 @@ async def deploy_rtsp(file_video_name: str) -> Dict[str, Any]:
 
     try:
         client = get_docker_client()
-        abs_video_path = os.path.abspath(video_path)
-        abs_videos_dir = os.path.abspath("./videos")
+        abs_videos_dir = os.path.abspath('./videos')
 
-        print('abs video dir: ', abs_videos_dir)
-
-        print(f'Deploying RTSP stream for {abs_video_path} on port {port}')
+        print(f'Deploying RTSP stream for {file_video_name} on port {port}')
 
         # Create Docker network for container communication
         network_name = f"rtsp-network-{stream_name}-{port}"
