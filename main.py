@@ -4,7 +4,7 @@ import socket
 import os
 import time
 import shutil
-from typing import Dict, Any
+from typing import Dict, List, Union, Any, Optional
 from datetime import datetime
 from dotenv import load_dotenv
 
@@ -32,6 +32,15 @@ def find_free_port() -> int:
         s.listen(1)
         port = s.getsockname()[1]
     return port
+
+def is_port_available(port: int) -> bool:
+    """Check if a port is available for binding"""
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        try:
+            s.bind(('', port))
+            return True
+        except OSError:
+            return False
 
 @app.get("/health",
          summary="Health Check",
@@ -164,6 +173,7 @@ async def root() -> Dict:
         "endpoints": {
             "health": "/health",
             "deploy": "/rtsp/deploy/{file_video_name}",
+            "clean": "/rtsp/clean/{file_video_name}",
             "cleanup": "/rtsp/clean-all"
         }
     }
@@ -172,7 +182,7 @@ async def root() -> Dict:
           summary="Deploy RTSP Stream",
           description="Deploy an RTSP stream for the specified MP4 video file using MediaMTX and FFmpeg",
           response_description="Port number where RTSP stream is available")
-async def deploy_rtsp(file_video_name: str) -> Dict[str, Any]:
+async def deploy_rtsp(file_video_name: str, port: Optional[int] = None) -> Dict[str, Any]:
     video_path = f"./videos/{file_video_name}"
 
     if not os.path.exists(video_path):
@@ -181,8 +191,14 @@ async def deploy_rtsp(file_video_name: str) -> Dict[str, Any]:
     if not file_video_name.endswith('.mp4'):
         raise HTTPException(status_code=400, detail="Only MP4 files are supported")
 
-    # For MediaMTX, we'll use the default port 8554 or find a free port for custom configuration
-    port = find_free_port()
+    # Use provided port or find a free port
+    if port is not None:
+        if port < 1 or port > 65535:
+            raise HTTPException(status_code=400, detail="Port must be between 1 and 65535")
+        if not is_port_available(port):
+            raise HTTPException(status_code=400, detail=f"Port {port} is already in use")
+    else:
+        port = find_free_port()
     stream_name = file_video_name.replace('.mp4', '').replace(' ', '_').replace('-', '_')
     mediamtx_container_name = f"mediamtx-{stream_name}-{port}"
     ffmpeg_container_name = f"ffmpeg-{stream_name}-{port}"
@@ -283,6 +299,77 @@ async def deploy_rtsp(file_video_name: str) -> Dict[str, Any]:
         except:
             pass
         raise HTTPException(status_code=500, detail=f"Deployment failed: {str(e)}")
+
+@app.delete("/rtsp/clean/{file_video_name}",
+           summary="Clean Specific RTSP Stream",
+           description="Stop and remove MediaMTX and FFmpeg Docker containers for a specific video file",
+           response_description="Confirmation message")
+async def clean_rtsp(file_video_name: str) -> Dict[str, Any]:
+    """
+    Clean up RTSP stream resources (containers and networks) for a specific video file.
+    The file_video_name should match the video file that was deployed.
+    """
+    try:
+        print(f'Cleaning RTSP Request for {file_video_name}...')
+        client = get_docker_client()
+        
+        # Convert file_video_name to stream_name (same logic as in deploy endpoint)
+        stream_name = file_video_name.replace('.mp4', '').replace(' ', '_').replace('-', '_')
+        
+        # Find containers matching the stream_name pattern
+        mediamtx_containers = client.containers.list(all=True, filters={"name": f"mediamtx-{stream_name}-"})
+        ffmpeg_containers = client.containers.list(all=True, filters={"name": f"ffmpeg-{stream_name}-"})
+        
+        all_containers = mediamtx_containers + ffmpeg_containers
+        
+        cleaned_count = 0
+        for container in all_containers:
+            try:
+                print(f'Removing Container: {container.name}')
+                container.stop()
+                container.remove()
+                cleaned_count += 1
+            except Exception as e:
+                print(f'Error removing container {container.name}: {str(e)}')
+                pass
+
+        # Clean up RTSP networks matching the stream_name pattern
+        networks_cleaned = 0
+        try:
+            networks = client.networks.list()
+            network_prefix = f"rtsp-network-{stream_name}-"
+            for network in networks:
+                if network.name.startswith(network_prefix):
+                    try:
+                        print(f'Removing Network: {network.name}')
+                        network.remove()
+                        networks_cleaned += 1
+                        print('Network Removed!')
+                    except Exception as e:
+                        print(f'Error removing network {network.name}: {str(e)}')
+                        pass
+        except Exception as e:
+            print(f'Error listing networks: {str(e)}')
+            pass
+
+        if cleaned_count == 0 and networks_cleaned == 0:
+            raise HTTPException(
+                status_code=404, 
+                detail=f"No RTSP resources found for video file: {file_video_name}"
+            )
+
+        return {
+            "message": f"Cleaned RTSP resources for {file_video_name}",
+            "file_video_name": file_video_name,
+            "stream_name": stream_name,
+            "containers_cleaned": cleaned_count,
+            "networks_cleaned": networks_cleaned
+        }
+
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Cleanup failed: {str(e)}")
 
 @app.delete("/rtsp/clean-all",
            summary="Clean All RTSP Containers",
