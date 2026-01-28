@@ -1,10 +1,14 @@
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, UploadFile, File
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.staticfiles import StaticFiles
+from fastapi.responses import FileResponse
 import docker
 import socket
 import os
 import time
 import shutil
-from typing import Dict, List, Union, Any, Optional
+import re
+from typing import Dict, List, Any, Optional
 from datetime import datetime
 from dotenv import load_dotenv
 
@@ -14,11 +18,32 @@ load_dotenv()
 # Get SERVER_IP from environment variable, default to localhost
 SERVER_IP = os.getenv('SERVER_IP', 'localhost')
 
+STATIC_DIR = os.getenv("STATIC_DIR", "./static")
+VIDEOS_DIR = os.getenv("VIDEOS_DIR", "./videos")
+# When this API runs inside Docker (see docker-compose.yml), VIDEOS_DIR may be a
+# container path (e.g. /app/videos). However, bind mounts in containers started
+# via the host Docker daemon must reference *host* paths. Set HOST_VIDEOS_DIR to
+# the absolute host path of the videos directory (e.g. /home/you/rtsp-service/videos).
+HOST_VIDEOS_DIR = os.getenv("HOST_VIDEOS_DIR")
+MAX_UPLOAD_BYTES = int(os.getenv("MAX_UPLOAD_BYTES", str(500 * 1024 * 1024)))  # 500MB default
+
 app = FastAPI(
     title="RTSP Service API",
     description="API for deploying RTSP streams from MP4 video files using Docker",
     version="1.0.0"
 )
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=os.getenv("CORS_ALLOW_ORIGINS", "*").split(","),
+    allow_credentials=False,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+# Serve the static dashboard at /app/
+if os.path.isdir(STATIC_DIR):
+    app.mount("/app", StaticFiles(directory=STATIC_DIR, html=True), name="app")
 
 def get_docker_client():
     try:
@@ -41,6 +66,37 @@ def is_port_available(port: int) -> bool:
             return True
         except OSError:
             return False
+
+_SAFE_FILENAME_RE = re.compile(r"[^A-Za-z0-9._ -]+")
+
+def sanitize_filename(filename: str) -> str:
+    """
+    Basic filename sanitization:
+    - remove any path components
+    - allow only a safe character set
+    - disallow empty/hidden traversal results
+    """
+    base = os.path.basename(filename or "").strip()
+    base = _SAFE_FILENAME_RE.sub("_", base)
+    base = base.strip(" .")
+    if not base or base in {".", ".."}:
+        raise HTTPException(status_code=400, detail="Invalid filename")
+    return base
+
+def parse_container_stream(container_name: str) -> Optional[Dict[str, Any]]:
+    """
+    Parse container name format: mediamtx-{stream_name}-{port}
+    Returns {stream_name, port} or None.
+    """
+    if not container_name.startswith("mediamtx-"):
+        return None
+    rest = container_name[len("mediamtx-"):]
+    if "-" not in rest:
+        return None
+    stream_name, port_str = rest.rsplit("-", 1)
+    if not port_str.isdigit():
+        return None
+    return {"stream_name": stream_name, "port": int(port_str)}
 
 @app.get("/health",
          summary="Health Check",
@@ -111,7 +167,7 @@ async def health_check() -> Dict:
     
     # Check videos directory
     try:
-        videos_path = "./videos"
+        videos_path = VIDEOS_DIR
         if os.path.exists(videos_path):
             video_files = [f for f in os.listdir(videos_path) if f.endswith('.mp4')]
             health_status["checks"]["videos_directory"] = {
@@ -171,25 +227,121 @@ async def root() -> Dict:
         "status": "running",
         "timestamp": datetime.now().isoformat(),
         "endpoints": {
+            "ui": "/app/",
             "health": "/health",
+            "videos": "/videos",
+            "videos_upload": "/videos/upload",
+            "streams": "/rtsp/streams",
             "deploy": "/rtsp/deploy/{file_video_name}",
             "clean": "/rtsp/clean/{file_video_name}",
             "cleanup": "/rtsp/clean-all"
         }
     }
 
+@app.get("/videos",
+         summary="List Videos",
+         description="List available MP4 videos from the videos directory",
+         response_description="List of available video filenames")
+async def list_videos() -> Dict[str, Any]:
+    if not os.path.exists(VIDEOS_DIR):
+        os.makedirs(VIDEOS_DIR, exist_ok=True)
+    videos = sorted([f for f in os.listdir(VIDEOS_DIR) if f.lower().endswith(".mp4")])
+    return {"videos": videos, "path": os.path.abspath(VIDEOS_DIR)}
+
+@app.post("/videos/upload",
+          summary="Upload Video",
+          description="Upload an MP4 video to the videos directory (multipart/form-data)",
+          response_description="Uploaded filename")
+async def upload_video(file: UploadFile = File(...)) -> Dict[str, Any]:
+    filename = sanitize_filename(file.filename or "")
+    if not filename.lower().endswith(".mp4"):
+        raise HTTPException(status_code=400, detail="Only MP4 files are supported")
+
+    # Basic content-type check (best-effort; clients may omit/misreport)
+    if file.content_type and file.content_type not in {"video/mp4", "application/octet-stream"}:
+        raise HTTPException(status_code=400, detail=f"Unsupported content type: {file.content_type}")
+
+    if not os.path.exists(VIDEOS_DIR):
+        os.makedirs(VIDEOS_DIR, exist_ok=True)
+
+    dest_path = os.path.join(VIDEOS_DIR, filename)
+    tmp_path = dest_path + ".uploading"
+
+    total = 0
+    try:
+        with open(tmp_path, "wb") as out:
+            while True:
+                chunk = await file.read(1024 * 1024)  # 1MB
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > MAX_UPLOAD_BYTES:
+                    raise HTTPException(status_code=400, detail=f"File too large (max {MAX_UPLOAD_BYTES} bytes)")
+                out.write(chunk)
+        os.replace(tmp_path, dest_path)
+    finally:
+        try:
+            await file.close()
+        except Exception:
+            pass
+        # Best-effort cleanup if we errored before replace()
+        if os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except Exception:
+                pass
+
+    return {"filename": filename, "bytes": total}
+
+@app.get("/rtsp/streams",
+         summary="List Deployed RTSP Streams",
+         description="List currently deployed RTSP streams derived from running MediaMTX containers",
+         response_description="Deployed streams")
+async def list_streams() -> Dict[str, Any]:
+    client = get_docker_client()
+    # Only list running containers so "deployed" = currently active (exited containers are not shown)
+    mediamtx_containers = client.containers.list(all=False, filters={"name": "mediamtx-"})
+
+    streams: List[Dict[str, Any]] = []
+    for c in mediamtx_containers:
+        parsed = parse_container_stream(c.name)
+        if not parsed:
+            continue
+        stream_name = parsed["stream_name"]
+        port = parsed["port"]
+        labels = (c.labels or {})
+        file_video_name = labels.get("rtsp.file_video_name")
+
+        streams.append({
+            "stream_name": stream_name,
+            "file_video_name": file_video_name,
+            "port": port,
+            "rtsp_url": f"rtsp://{SERVER_IP}:{port}/{stream_name}",
+            "hls_url": f"http://{SERVER_IP}:{port + 200}/{stream_name}",
+            "api_port": port + 1000,
+            "container_name": c.name,
+            "status": c.status,
+            "created": c.attrs.get("Created", ""),
+        })
+
+    # Most recent first (created is ISO string)
+    streams.sort(key=lambda s: s.get("created", ""), reverse=True)
+    return {"streams": streams, "count": len(streams)}
+
 @app.post("/rtsp/deploy/{file_video_name}",
           summary="Deploy RTSP Stream",
           description="Deploy an RTSP stream for the specified MP4 video file using MediaMTX and FFmpeg",
           response_description="Port number where RTSP stream is available")
 async def deploy_rtsp(file_video_name: str, port: Optional[int] = None) -> Dict[str, Any]:
-    video_path = f"./videos/{file_video_name}"
+    # Treat the path parameter as a filename, not a filesystem path.
+    file_video_name = sanitize_filename(file_video_name)
+    if not file_video_name.lower().endswith(".mp4"):
+        raise HTTPException(status_code=400, detail="Only MP4 files are supported")
+
+    video_path = os.path.join(VIDEOS_DIR, file_video_name)
 
     if not os.path.exists(video_path):
         raise HTTPException(status_code=404, detail="Video file not found")
-
-    if not file_video_name.endswith('.mp4'):
-        raise HTTPException(status_code=400, detail="Only MP4 files are supported")
 
     # Use provided port or find a free port
     if port is not None:
@@ -205,7 +357,12 @@ async def deploy_rtsp(file_video_name: str, port: Optional[int] = None) -> Dict[
 
     try:
         client = get_docker_client()
-        abs_videos_dir = os.path.abspath('./videos')
+        # IMPORTANT: Docker bind mounts are resolved on the Docker host, but this
+        # code runs inside a container. We therefore cannot reliably check the
+        # existence of the *host* path here. Instead, we:
+        #  - use HOST_VIDEOS_DIR when provided (assumed to be a valid host path)
+        #  - fall back to the container's VIDEOS_DIR path (for non-Docker setups)
+        docker_videos_dir = HOST_VIDEOS_DIR or os.path.abspath(VIDEOS_DIR)
 
         print(f'Deploying RTSP stream for {file_video_name} on port {port}')
 
@@ -238,6 +395,11 @@ async def deploy_rtsp(file_video_name: str, port: Optional[int] = None) -> Dict[
                 "MTX_HLSADDRESS": f"0.0.0.0:{port + 200}",
                 "MTX_WEBRTCADDRESS": f"0.0.0.0:{port + 300}"
             },
+            labels={
+                "rtsp.stream_name": stream_name,
+                "rtsp.port": str(port),
+                "rtsp.file_video_name": file_video_name,
+            },
             network=network_name,
             detach=True,
             remove=False
@@ -253,7 +415,12 @@ async def deploy_rtsp(file_video_name: str, port: Optional[int] = None) -> Dict[
             "cr.cynapse.ai/iop/ffmpeg:latest",
             name=ffmpeg_container_name,
             command=f"ffmpeg -re -stream_loop -1 -i /videos/{file_video_name} -c copy -f rtsp rtsp://{mediamtx_container_name}:{port}/{stream_name}",
-            volumes={abs_videos_dir: {'bind': '/videos', 'mode': 'ro'}},
+            volumes={docker_videos_dir: {'bind': '/videos', 'mode': 'ro'}},
+            labels={
+                "rtsp.stream_name": stream_name,
+                "rtsp.port": str(port),
+                "rtsp.file_video_name": file_video_name,
+            },
             network=network_name,
             detach=True,
             remove=False
@@ -312,6 +479,9 @@ async def clean_rtsp(file_video_name: str) -> Dict[str, Any]:
     try:
         print(f'Cleaning RTSP Request for {file_video_name}...')
         client = get_docker_client()
+
+        # Treat the path parameter as a filename, not a filesystem path.
+        file_video_name = sanitize_filename(file_video_name)
         
         # Convert file_video_name to stream_name (same logic as in deploy endpoint)
         stream_name = file_video_name.replace('.mp4', '').replace(' ', '_').replace('-', '_')
