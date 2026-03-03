@@ -96,11 +96,23 @@ def _build_ffmpeg_command(
     mediamtx_host: str,
     port: int,
     stream_name: str,
-    use_gpu: bool
+    codec: str,
+    use_gpu: bool,
 ) -> str:
     output_url = f"rtsp://{mediamtx_host}:{port}/{stream_name}"
+    rtsp_tail = f"-f rtsp -rtsp_transport tcp -buffer_size 4194304 {output_url}"
+
+    if codec == "copy":
+        print(f'Creating FFMPEG Command Using copy (remux): {file_video_name}')
+        return (
+            f"ffmpeg -readrate 1 -stream_loop -1 -fflags +genpts "
+            f"-i /videos/{file_video_name} "
+            f"-map 0:v:0 -an -c:v copy "
+            f"{rtsp_tail}"
+        )
+
     base = (
-        f"ffmpeg -re -stream_loop -1 -fflags +genpts -i /videos/{file_video_name} "
+        f"ffmpeg -readrate 1 -stream_loop -1 -fflags +genpts -i /videos/{file_video_name} "
         f"-map 0:v:0 -an "
     )
     if use_gpu:
@@ -109,7 +121,7 @@ def _build_ffmpeg_command(
             base
             + "-c:v h264_nvenc -preset p4 -tune ll -pix_fmt yuv420p "
             + "-g 50 -bf 0 -rc cbr -b:v 4M -maxrate 4M -bufsize 8M "
-            + f"-f rtsp -rtsp_transport tcp {output_url}"
+            + rtsp_tail
         )
 
     print(f'Creating FFMPEG Command Using CPU: {file_video_name}')
@@ -118,7 +130,7 @@ def _build_ffmpeg_command(
         + "-c:v libx264 -preset veryfast -tune zerolatency -pix_fmt yuv420p "
         + "-g 50 -keyint_min 50 -sc_threshold 0 -bf 0 "
         + "-b:v 4M -maxrate 4M -bufsize 8M "
-        + f"-f rtsp -rtsp_transport tcp {output_url}"
+        + rtsp_tail
     )
 
 def _is_ffmpeg_gpu_available(client, ffmpeg_image: str) -> bool:
@@ -404,6 +416,7 @@ async def list_streams() -> Dict[str, Any]:
             "stream_name": stream_name,
             "file_video_name": file_video_name,
             "port": port,
+            "codec": labels.get("rtsp.codec"),
             "rtsp_url": f"rtsp://{SERVER_IP}:{port}/{stream_name}",
             "hls_url": f"http://{SERVER_IP}:{port + 200}/{stream_name}",
             "api_port": port + 1000,
@@ -420,7 +433,11 @@ async def list_streams() -> Dict[str, Any]:
           summary="Deploy RTSP Stream",
           description="Deploy an RTSP stream for the specified MP4 video file using MediaMTX and FFmpeg",
           response_description="Port number where RTSP stream is available")
-async def deploy_rtsp(file_video_name: str, port: Optional[int] = None) -> Dict[str, Any]:
+async def deploy_rtsp(
+    file_video_name: str,
+    port: Optional[int] = None,
+    codec: str = "copy",
+) -> Dict[str, Any]:
     # Treat the path parameter as a filename, not a filesystem path.
     file_video_name = sanitize_filename(file_video_name)
     if not file_video_name.lower().endswith(".mp4"):
@@ -430,6 +447,13 @@ async def deploy_rtsp(file_video_name: str, port: Optional[int] = None) -> Dict[
 
     if not os.path.exists(video_path):
         raise HTTPException(status_code=404, detail="Video file not found")
+
+    codec = (codec or "copy").strip().lower()
+    if codec not in ("copy", "gpu", "cpu", "auto"):
+        raise HTTPException(
+            status_code=400,
+            detail="codec must be one of: copy, gpu, cpu, auto",
+        )
 
     # Use provided port or find a free port
     if port is not None:
@@ -466,12 +490,14 @@ async def deploy_rtsp(file_video_name: str, port: Optional[int] = None) -> Dict[
                 "MTX_HLSADDRESS": f"0.0.0.0:{port + 200}",
                 "MTX_WEBRTCADDRESS": f"0.0.0.0:{port + 300}",
                 "MTX_PROTOCOLS": "tcp",
-                "MTX_WRITEQUEUESIZE": "16384",
+                "MTX_WRITEQUEUESIZE": "32768",
+                "MTX_READBUFFERCOUNT": "4096",
             },
             labels={
                 "rtsp.stream_name": stream_name,
                 "rtsp.port": str(port),
                 "rtsp.file_video_name": file_video_name,
+                "rtsp.codec": codec,
             },
             detach=True,
             remove=False
@@ -483,14 +509,26 @@ async def deploy_rtsp(file_video_name: str, port: Optional[int] = None) -> Dict[
         time.sleep(3)
 
         # Start FFmpeg container to stream the video to MediaMTX.
-        # Prefer GPU encoding when available; fall back to CPU automatically.
-        use_gpu = FFMPEG_ENABLE_GPU and _is_ffmpeg_gpu_available(client, FFMPEG_IMAGE)
+        # Determine encoder: copy = remux only; auto = GPU if available else CPU; gpu/cpu = explicit.
+        if codec == "copy":
+            use_gpu = False
+            encoder_label = "copy"
+        elif codec == "gpu":
+            use_gpu = True
+            encoder_label = "h264_nvenc"
+        elif codec == "cpu":
+            use_gpu = False
+            encoder_label = "libx264"
+        else:  # auto
+            use_gpu = FFMPEG_ENABLE_GPU and _is_ffmpeg_gpu_available(client, FFMPEG_IMAGE)
+            encoder_label = "h264_nvenc" if use_gpu else "libx264"
 
         ffmpeg_command = _build_ffmpeg_command(
             file_video_name=file_video_name,
             mediamtx_host="127.0.0.1",
             port=port,
             stream_name=stream_name,
+            codec=codec,
             use_gpu=use_gpu,
         )
         ffmpeg_run_kwargs: Dict[str, Any] = {
@@ -503,7 +541,8 @@ async def deploy_rtsp(file_video_name: str, port: Optional[int] = None) -> Dict[
                 "rtsp.stream_name": stream_name,
                 "rtsp.port": str(port),
                 "rtsp.file_video_name": file_video_name,
-                "rtsp.encoder": "h264_nvenc" if use_gpu else "libx264",
+                "rtsp.codec": codec,
+                "rtsp.encoder": encoder_label,
             },
             "detach": True,
             "remove": False,
@@ -514,17 +553,18 @@ async def deploy_rtsp(file_video_name: str, port: Optional[int] = None) -> Dict[
             ]
             ffmpeg_run_kwargs["environment"] = {"NVIDIA_DRIVER_CAPABILITIES": NVIDIA_DRIVER_CAPABILITIES}
 
-        print(f"FFmpeg encoder selected: {'GPU (h264_nvenc)' if use_gpu else 'CPU (libx264)'}")
+        print(f"FFmpeg encoder selected: {encoder_label}")
         ffmpeg_container = client.containers.run(**ffmpeg_run_kwargs)
 
         print(f'FFmpeg Container: {ffmpeg_container}')
 
         return {
-            "port": port, 
-            "stream_name": stream_name, 
+            "port": port,
+            "stream_name": stream_name,
+            "codec": codec,
             "rtsp_url": f"rtsp://{SERVER_IP}:{port}/{stream_name}",
             "api_port": port + 1000,
-            "hls_url": f"http://{SERVER_IP}:{port + 200}/{stream_name}"
+            "hls_url": f"http://{SERVER_IP}:{port + 200}/{stream_name}",
         }
 
     except docker.errors.APIError as e:
