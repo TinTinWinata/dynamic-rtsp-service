@@ -9,6 +9,7 @@ const els = {
   uploadFile: $('uploadFile'),
   btnUpload: $('btnUpload'),
   deploySelect: $('deploySelect'),
+  deployCodec: $('deployCodec'),
   btnDeploy: $('btnDeploy'),
   deployResult: $('deployResult'),
   streamsList: $('streamsList'),
@@ -108,11 +109,12 @@ function renderStreams(streams) {
 
     const left = document.createElement('div');
     left.className = 'left';
+    const codecLabel = s.codec ? s.codec : '—';
     left.innerHTML = `
       <div class="row" style="justify-content:space-between">
         <div>
           <div style="font-weight:600">${escapeHtml(s.stream_name)}</div>
-          <div class="pill"><span class="dot ${statusDot(s.status)}"></span>${escapeHtml(s.status || 'unknown')} • port ${escapeHtml(s.port)}</div>
+          <div class="pill"><span class="dot ${statusDot(s.status)}"></span>${escapeHtml(s.status || 'unknown')} • port ${escapeHtml(s.port)} • <span class="label">codec</span> ${escapeHtml(codecLabel)}</div>
         </div>
       </div>
       <div class="muted">${escapeHtml(s.container_name || '')}</div>
@@ -219,9 +221,10 @@ function setDeployLoading(isLoading, filename) {
 
 async function deploy(filename) {
   if (!filename) return;
+  const codec = (els.deployCodec && els.deployCodec.value) ? els.deployCodec.value : 'copy';
   setDeployLoading(true, filename);
   try {
-    const r = await api(`/rtsp/deploy/${encodeURIComponent(filename)}`, { method: 'POST' });
+    const r = await api(`/rtsp/deploy/${encodeURIComponent(filename)}?codec=${encodeURIComponent(codec)}`, { method: 'POST' });
     els.deployResult.hidden = false;
     els.deployResult.classList.remove('is-loading');
     els.deployResult.innerHTML = `Deployed <b>${escapeHtml(filename)}</b> \u2192 <span class="muted">${escapeHtml(r.rtsp_url)}</span>`;

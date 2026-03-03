@@ -72,6 +72,10 @@
           <div class="stack">
             <div class="row">
               <select id="deploySelect" class="select"></select>
+              <select id="deployCodec" class="select" title="No re-encode = copy; Re-encode = GPU">
+                <option value="copy" selected>No re-encode (copy)</option>
+                <option value="gpu">Re-encode (GPU)</option>
+              </select>
               <button id="btnDeploy" class="btn" disabled>Deploy</button>
             </div>
             <div id="deployResult" class="result" hidden></div>

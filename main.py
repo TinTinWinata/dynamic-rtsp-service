@@ -489,6 +489,7 @@ async def deploy_rtsp(
                 "MTX_RTMPADDRESS": f"0.0.0.0:{port + 100}",
                 "MTX_HLSADDRESS": f"0.0.0.0:{port + 200}",
                 "MTX_WEBRTCADDRESS": f"0.0.0.0:{port + 300}",
+                "MTX_WEBRTCLOCALUDPADDRESS": f"0.0.0.0:{port + 400}",
                 "MTX_PROTOCOLS": "tcp",
                 "MTX_WRITEQUEUESIZE": "32768",
                 "MTX_READBUFFERCOUNT": "4096",
