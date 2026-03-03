@@ -198,6 +198,19 @@ def parse_container_stream(container_name: str) -> Optional[Dict[str, Any]]:
         return None
     return {"stream_name": stream_name, "port": int(port_str)}
 
+
+def _container_port(container_name: str) -> Optional[int]:
+    """
+    Extract port from container name: mediamtx-{stream_name}-{port} or ffmpeg-{stream_name}-{port}.
+    Returns port number or None.
+    """
+    if not (container_name.startswith("mediamtx-") or container_name.startswith("ffmpeg-")):
+        return None
+    if "-" not in container_name:
+        return None
+    _, port_str = container_name.rsplit("-", 1)
+    return int(port_str) if port_str.isdigit() else None
+
 @app.get("/health",
          summary="Health Check",
          description="Check the health status of the RTSP service and Docker connectivity",
@@ -333,6 +346,7 @@ async def root() -> Dict:
             "videos_upload": "/videos/upload",
             "streams": "/rtsp/streams",
             "deploy": "/rtsp/deploy/{file_video_name}",
+            "stream_delete": "/rtsp/stream/{port}",
             "clean": "/rtsp/clean/{file_video_name}",
             "cleanup": "/rtsp/clean-all"
         }
@@ -588,6 +602,50 @@ async def deploy_rtsp(
         except Exception:
             pass
         raise HTTPException(status_code=500, detail=f"Deployment failed: {str(e)}")
+
+@app.delete("/rtsp/stream/{port}",
+           summary="Stop One RTSP Stream by Port",
+           description="Stop and remove the single MediaMTX and FFmpeg deployment for the given port (use this when multiple streams use the same video file)",
+           response_description="Confirmation message")
+async def clean_rtsp_by_port(port: int) -> Dict[str, Any]:
+    """
+    Clean up the single RTSP deployment that uses this port.
+    Use this to remove one of several streams that share the same video file.
+    """
+    if port < 1 or port > 65535:
+        raise HTTPException(status_code=400, detail="Port must be between 1 and 65535")
+    try:
+        client = get_docker_client()
+        mediamtx_all = client.containers.list(all=True, filters={"name": "mediamtx-"})
+        ffmpeg_all = client.containers.list(all=True, filters={"name": "ffmpeg-"})
+        to_remove = [
+            c for c in mediamtx_all + ffmpeg_all
+            if _container_port(c.name) == port
+        ]
+        cleaned_count = 0
+        for container in to_remove:
+            try:
+                print(f"Removing container: {container.name}")
+                container.stop()
+                container.remove()
+                cleaned_count += 1
+            except Exception as e:
+                print(f"Error removing container {container.name}: {e}")
+        if cleaned_count == 0:
+            raise HTTPException(
+                status_code=404,
+                detail=f"No RTSP stream found for port {port}",
+            )
+        return {
+            "message": f"Stopped RTSP stream on port {port}",
+            "port": port,
+            "containers_cleaned": cleaned_count,
+        }
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Cleanup failed: {str(e)}")
+
 
 @app.delete("/rtsp/clean/{file_video_name}",
            summary="Clean Specific RTSP Stream",

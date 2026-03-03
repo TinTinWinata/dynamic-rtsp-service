@@ -129,9 +129,8 @@ function renderStreams(streams) {
     const stop = document.createElement('button');
     stop.className = 'btn btn-danger';
     stop.textContent = 'Stop';
-    stop.disabled = !s.file_video_name;
-    stop.title = s.file_video_name ? '' : 'Missing file mapping; redeploy to populate labels.';
-    stop.addEventListener('click', () => clean(s.file_video_name));
+    stop.title = `Stop this stream (port ${s.port})`;
+    stop.addEventListener('click', () => stopStream(s.port, s.stream_name));
 
     el.appendChild(left);
     el.appendChild(right);
@@ -237,12 +236,12 @@ async function deploy(filename) {
   }
 }
 
-async function clean(filename) {
-  if (!filename) return;
-  if (!confirm(`Stop stream for ${filename}?`)) return;
+async function stopStream(port, streamName) {
+  if (port == null) return;
+  if (!confirm(`Stop stream "${streamName}" on port ${port}?`)) return;
   try {
-    await api(`/rtsp/clean/${encodeURIComponent(filename)}`, { method: 'DELETE' });
-    showToast('Stopped', filename);
+    await api(`/rtsp/stream/${port}`, { method: 'DELETE' });
+    showToast('Stopped', `Stream on port ${port}`);
     await refreshAll();
   } catch (e) {
     showToast('Stop failed', e.message || String(e));
