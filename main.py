@@ -26,6 +26,13 @@ VIDEOS_DIR = os.getenv("VIDEOS_DIR", "./videos")
 # the absolute host path of the videos directory (e.g. /home/you/rtsp-service/videos).
 HOST_VIDEOS_DIR = os.getenv("HOST_VIDEOS_DIR")
 MAX_UPLOAD_BYTES = int(os.getenv("MAX_UPLOAD_BYTES", str(500 * 1024 * 1024)))  # 500MB default
+FFMPEG_IMAGE = os.getenv("FFMPEG_IMAGE", "cr.cynapse.ai/iop/ffmpeg:latest")
+FFMPEG_GPU_PROBE_CACHE_SECONDS = int(os.getenv("FFMPEG_GPU_PROBE_CACHE_SECONDS", "60"))
+FFMPEG_ENABLE_GPU = os.getenv("FFMPEG_ENABLE_GPU", "true").strip().lower() in {"1", "true", "yes", "on"}
+NVIDIA_DRIVER_CAPABILITIES = os.getenv("NVIDIA_DRIVER_CAPABILITIES", "video,compute,utility")
+
+_GPU_AVAILABLE_CACHE: Optional[bool] = None
+_GPU_AVAILABLE_CACHE_TS: float = 0.0
 
 app = FastAPI(
     title="RTSP Service API",
@@ -82,6 +89,87 @@ def sanitize_filename(filename: str) -> str:
     if not base or base in {".", ".."}:
         raise HTTPException(status_code=400, detail="Invalid filename")
     return base
+
+def _build_ffmpeg_command(
+    *,
+    file_video_name: str,
+    mediamtx_host: str,
+    port: int,
+    stream_name: str,
+    use_gpu: bool
+) -> str:
+    output_url = f"rtsp://{mediamtx_host}:{port}/{stream_name}"
+    base = (
+        f"ffmpeg -re -stream_loop -1 -fflags +genpts -i /videos/{file_video_name} "
+        f"-map 0:v:0 -an "
+    )
+    if use_gpu:
+        print(f'Creating FFMPEG Command Using GPU: {file_video_name}')
+        return (
+            base
+            + "-c:v h264_nvenc -preset p4 -tune ll -pix_fmt yuv420p "
+            + "-g 50 -bf 0 -rc cbr -b:v 4M -maxrate 4M -bufsize 8M "
+            + f"-f rtsp -rtsp_transport tcp {output_url}"
+        )
+
+    print(f'Creating FFMPEG Command Using CPU: {file_video_name}')
+    return (
+        base
+        + "-c:v libx264 -preset veryfast -tune zerolatency -pix_fmt yuv420p "
+        + "-g 50 -keyint_min 50 -sc_threshold 0 -bf 0 "
+        + "-b:v 4M -maxrate 4M -bufsize 8M "
+        + f"-f rtsp -rtsp_transport tcp {output_url}"
+    )
+
+def _is_ffmpeg_gpu_available(client, ffmpeg_image: str) -> bool:
+    global _GPU_AVAILABLE_CACHE, _GPU_AVAILABLE_CACHE_TS
+
+    now = time.time()
+    if (
+        _GPU_AVAILABLE_CACHE is not None
+        and (now - _GPU_AVAILABLE_CACHE_TS) < FFMPEG_GPU_PROBE_CACHE_SECONDS
+    ):
+        return _GPU_AVAILABLE_CACHE
+
+    gpu_available = False
+    try:
+        info = client.info() or {}
+        runtimes = (info.get("Runtimes") or {})
+        if "nvidia" not in runtimes:
+            _GPU_AVAILABLE_CACHE = False
+            _GPU_AVAILABLE_CACHE_TS = now
+            return False
+
+        # Run a tiny real encode to validate NVENC can initialize
+        client.containers.run(
+            ffmpeg_image,
+            command=[
+                "ffmpeg",
+                "-hide_banner",
+                "-v", "error",
+                "-f", "lavfi",
+                "-i", "color=c=black:s=1280x720:r=1",
+                "-frames:v", "1",
+                "-c:v", "h264_nvenc",
+                "-f", "null",
+                "-",
+            ],
+            remove=True,
+            detach=False,
+            stdout=True,
+            stderr=True,
+            network_mode="none",
+            device_requests=[docker.types.DeviceRequest(count=-1, capabilities=[["gpu"]])],
+            environment={"NVIDIA_DRIVER_CAPABILITIES": NVIDIA_DRIVER_CAPABILITIES},
+        )
+        gpu_available = True
+    except Exception as e:
+        print(f"GPU probe failed; falling back to CPU: {e}")
+        gpu_available = False
+
+    _GPU_AVAILABLE_CACHE = gpu_available
+    _GPU_AVAILABLE_CACHE_TS = now
+    return gpu_available
 
 def parse_container_stream(container_name: str) -> Optional[Dict[str, Any]]:
     """
@@ -366,41 +454,25 @@ async def deploy_rtsp(file_video_name: str, port: Optional[int] = None) -> Dict[
 
         print(f'Deploying RTSP stream for {file_video_name} on port {port}')
 
-        # Create Docker network for container communication
-        network_name = f"rtsp-network-{stream_name}-{port}"
-        try:
-            network = client.networks.create(network_name, driver="bridge")
-        except docker.errors.APIError as e:
-            if "already exists" in str(e):
-                network = client.networks.get(network_name)
-            else:
-                raise
-
-        # Start MediaMTX container with environment variables for configuration
         mediamtx_container = client.containers.run(
             "bluenviron/mediamtx:latest",
             name=mediamtx_container_name,
-            ports={
-                f'{port}/tcp': port,           # RTSP port
-                f'{port + 100}/tcp': port + 100,  # RTMP port  
-                f'{port + 200}/tcp': port + 200,  # HLS port
-                f'{port + 300}/udp': port + 300,  # WebRTC port
-                f'{port + 1000}/tcp': port + 1000  # API port
-            },
+            network_mode="host",
             environment={
                 "MTX_API": "yes",
                 "MTX_APIADDRESS": f"0.0.0.0:{port + 1000}",
                 "MTX_RTSPADDRESS": f"0.0.0.0:{port}",
                 "MTX_RTMPADDRESS": f"0.0.0.0:{port + 100}",
                 "MTX_HLSADDRESS": f"0.0.0.0:{port + 200}",
-                "MTX_WEBRTCADDRESS": f"0.0.0.0:{port + 300}"
+                "MTX_WEBRTCADDRESS": f"0.0.0.0:{port + 300}",
+                "MTX_PROTOCOLS": "tcp",
+                "MTX_WRITEQUEUESIZE": "16384",
             },
             labels={
                 "rtsp.stream_name": stream_name,
                 "rtsp.port": str(port),
                 "rtsp.file_video_name": file_video_name,
             },
-            network=network_name,
             detach=True,
             remove=False
         )
@@ -410,21 +482,40 @@ async def deploy_rtsp(file_video_name: str, port: Optional[int] = None) -> Dict[
         # Wait a moment for MediaMTX to start
         time.sleep(3)
 
-        # Start FFmpeg container to stream the video to MediaMTX
-        ffmpeg_container = client.containers.run(
-            "cr.cynapse.ai/iop/ffmpeg:latest",
-            name=ffmpeg_container_name,
-            command=f"ffmpeg -re -stream_loop -1 -i /videos/{file_video_name} -c copy -f rtsp rtsp://{mediamtx_container_name}:{port}/{stream_name}",
-            volumes={docker_videos_dir: {'bind': '/videos', 'mode': 'ro'}},
-            labels={
+        # Start FFmpeg container to stream the video to MediaMTX.
+        # Prefer GPU encoding when available; fall back to CPU automatically.
+        use_gpu = FFMPEG_ENABLE_GPU and _is_ffmpeg_gpu_available(client, FFMPEG_IMAGE)
+
+        ffmpeg_command = _build_ffmpeg_command(
+            file_video_name=file_video_name,
+            mediamtx_host="127.0.0.1",
+            port=port,
+            stream_name=stream_name,
+            use_gpu=use_gpu,
+        )
+        ffmpeg_run_kwargs: Dict[str, Any] = {
+            "image": FFMPEG_IMAGE,
+            "name": ffmpeg_container_name,
+            "command": ffmpeg_command,
+            "volumes": {docker_videos_dir: {'bind': '/videos', 'mode': 'ro'}},
+            "network_mode": "host",
+            "labels": {
                 "rtsp.stream_name": stream_name,
                 "rtsp.port": str(port),
                 "rtsp.file_video_name": file_video_name,
+                "rtsp.encoder": "h264_nvenc" if use_gpu else "libx264",
             },
-            network=network_name,
-            detach=True,
-            remove=False
-        )
+            "detach": True,
+            "remove": False,
+        }
+        if use_gpu:
+            ffmpeg_run_kwargs["device_requests"] = [
+                docker.types.DeviceRequest(count=-1, capabilities=[["gpu"]])
+            ]
+            ffmpeg_run_kwargs["environment"] = {"NVIDIA_DRIVER_CAPABILITIES": NVIDIA_DRIVER_CAPABILITIES}
+
+        print(f"FFmpeg encoder selected: {'GPU (h264_nvenc)' if use_gpu else 'CPU (libx264)'}")
+        ffmpeg_container = client.containers.run(**ffmpeg_run_kwargs)
 
         print(f'FFmpeg Container: {ffmpeg_container}')
 
@@ -437,33 +528,23 @@ async def deploy_rtsp(file_video_name: str, port: Optional[int] = None) -> Dict[
         }
 
     except docker.errors.APIError as e:
-        # Clean up any created containers and network on error
         try:
             client.containers.get(mediamtx_container_name).remove(force=True)
-        except:
+        except Exception:
             pass
         try:
             client.containers.get(ffmpeg_container_name).remove(force=True)
-        except:
-            pass
-        try:
-            client.networks.get(network_name).remove()
-        except:
+        except Exception:
             pass
         raise HTTPException(status_code=500, detail=f"Docker error: {str(e)}")
     except Exception as e:
-        # Clean up any created containers and network on error
         try:
             client.containers.get(mediamtx_container_name).remove(force=True)
-        except:
+        except Exception:
             pass
         try:
             client.containers.get(ffmpeg_container_name).remove(force=True)
-        except:
-            pass
-        try:
-            client.networks.get(network_name).remove()
-        except:
+        except Exception:
             pass
         raise HTTPException(status_code=500, detail=f"Deployment failed: {str(e)}")
 
@@ -503,26 +584,7 @@ async def clean_rtsp(file_video_name: str) -> Dict[str, Any]:
                 print(f'Error removing container {container.name}: {str(e)}')
                 pass
 
-        # Clean up RTSP networks matching the stream_name pattern
-        networks_cleaned = 0
-        try:
-            networks = client.networks.list()
-            network_prefix = f"rtsp-network-{stream_name}-"
-            for network in networks:
-                if network.name.startswith(network_prefix):
-                    try:
-                        print(f'Removing Network: {network.name}')
-                        network.remove()
-                        networks_cleaned += 1
-                        print('Network Removed!')
-                    except Exception as e:
-                        print(f'Error removing network {network.name}: {str(e)}')
-                        pass
-        except Exception as e:
-            print(f'Error listing networks: {str(e)}')
-            pass
-
-        if cleaned_count == 0 and networks_cleaned == 0:
+        if cleaned_count == 0:
             raise HTTPException(
                 status_code=404, 
                 detail=f"No RTSP resources found for video file: {file_video_name}"
@@ -533,7 +595,6 @@ async def clean_rtsp(file_video_name: str) -> Dict[str, Any]:
             "file_video_name": file_video_name,
             "stream_name": stream_name,
             "containers_cleaned": cleaned_count,
-            "networks_cleaned": networks_cleaned
         }
 
     except HTTPException:
@@ -566,25 +627,8 @@ async def clean_all_rtsp() -> Dict[str, Any]:
             except:
                 pass
 
-        # Clean up RTSP networks
-        networks_cleaned = 0
-        try:
-            networks = client.networks.list()
-            for network in networks:
-                if network.name.startswith("rtsp-network-"):
-                    try:
-                        print('Removing Network: ', network.name)
-                        network.remove()
-                        networks_cleaned += 1
-                        print('Network Removed!')
-                    except:
-                        pass
-        except:
-            pass
-
         return {
             "message": f"Cleaned {cleaned_count} RTSP-related containers (MediaMTX, FFmpeg)",
-            "networks_cleaned": networks_cleaned
         }
 
     except Exception as e:
