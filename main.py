@@ -504,6 +504,12 @@ async def deploy_rtsp(
                 "MTX_HLSADDRESS": f"0.0.0.0:{port + 200}",
                 "MTX_WEBRTCADDRESS": f"0.0.0.0:{port + 300}",
                 "MTX_WEBRTCLOCALUDPADDRESS": f"0.0.0.0:{port + 400}",
+                # SRT (:8890) and MoQ (:8892) listen on fixed default ports that are
+                # NOT offset per-stream. With network_mode=host, concurrent streams
+                # collide on these and mediamtx exits ("bind: address already in use").
+                # We don't use SRT/MoQ, so disable them.
+                "MTX_SRT": "no",
+                "MTX_MOQ": "no",
                 "MTX_PROTOCOLS": "tcp",
                 "MTX_WRITEQUEUESIZE": "32768",
                 "MTX_READBUFFERCOUNT": "4096",
