@@ -45,3 +45,6 @@ logs/
 
 # Docker
 .dockerignore
+
+# Venv
+.venv

@@ -28,6 +28,9 @@ RUN pip install --no-cache-dir -r requirements.txt
 # Copy application code
 COPY main.py .
 
+# Copy static dashboard
+COPY static ./static
+
 # Create videos directory
 RUN mkdir -p videos
 
