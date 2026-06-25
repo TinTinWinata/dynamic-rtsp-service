@@ -7,6 +7,7 @@ const els = {
   videosCount: $('videosCount'),
   uploadForm: $('uploadForm'),
   uploadFile: $('uploadFile'),
+  uploadMax: $('uploadMax'),
   btnUpload: $('btnUpload'),
   deploySelect: $('deploySelect'),
   deployCodec: $('deployCodec'),
@@ -25,6 +26,22 @@ function showToast(title, message) {
   showToast._t = setTimeout(() => {
     els.toast.hidden = true;
   }, 4000);
+}
+
+// Default to 5GB until the server reports the actual configured limit.
+let maxUploadBytes = 5 * 1024 * 1024 * 1024;
+
+function formatBytes(bytes) {
+  if (!Number.isFinite(bytes) || bytes <= 0) return '—';
+  const units = ['B', 'KB', 'MB', 'GB', 'TB'];
+  let i = 0;
+  let n = bytes;
+  while (n >= 1024 && i < units.length - 1) {
+    n /= 1024;
+    i++;
+  }
+  const rounded = n >= 100 || Number.isInteger(n) ? Math.round(n) : Math.round(n * 10) / 10;
+  return `${rounded} ${units[i]}`;
 }
 
 function escapeHtml(s) {
@@ -69,12 +86,24 @@ function renderVideos(videos) {
     const row = document.createElement('div');
     row.className = 'item';
     row.innerHTML = `<div><div class="name">${escapeHtml(v)}</div><div class="meta">MP4</div></div>`;
+    const btnGroup = document.createElement('div');
+    btnGroup.className = 'row';
+
     const btn = document.createElement('button');
     btn.className = 'btn btn-ghost';
     btn.setAttribute('data-deploy-for', v);
     btn.textContent = 'Deploy';
     btn.addEventListener('click', () => deploy(v));
-    row.appendChild(btn);
+    btnGroup.appendChild(btn);
+
+    const del = document.createElement('button');
+    del.className = 'btn btn-danger';
+    del.textContent = 'Delete';
+    del.title = `Delete ${v}`;
+    del.addEventListener('click', () => deleteVideo(v));
+    btnGroup.appendChild(del);
+
+    row.appendChild(btnGroup);
     els.videosList.appendChild(row);
 
     const opt = document.createElement('option');
@@ -159,6 +188,10 @@ async function refreshAll() {
       api('/videos'),
       api('/rtsp/streams'),
     ]);
+    if (Number.isFinite(v.max_upload_bytes) && v.max_upload_bytes > 0) {
+      maxUploadBytes = v.max_upload_bytes;
+    }
+    if (els.uploadMax) els.uploadMax.textContent = formatBytes(maxUploadBytes);
     renderVideos(v.videos || []);
     renderStreams(s.streams || []);
   } catch (e) {
@@ -248,6 +281,18 @@ async function stopStream(port, streamName) {
   }
 }
 
+async function deleteVideo(filename) {
+  if (!filename) return;
+  if (!confirm(`Delete video "${filename}"? This cannot be undone.`)) return;
+  try {
+    await api(`/videos/${encodeURIComponent(filename)}`, { method: 'DELETE' });
+    showToast('Deleted', filename);
+    await refreshAll();
+  } catch (e) {
+    showToast('Delete failed', e.message || String(e));
+  }
+}
+
 function validateUploadSelection() {
   const f = els.uploadFile.files && els.uploadFile.files[0];
   if (!f) {
@@ -255,9 +300,17 @@ function validateUploadSelection() {
     return;
   }
   const name = (f.name || '').toLowerCase();
-  const ok = name.endsWith('.mp4');
-  els.btnUpload.disabled = !ok;
-  if (!ok) showToast('Invalid file', 'Please choose an .mp4 file.');
+  if (!name.endsWith('.mp4')) {
+    els.btnUpload.disabled = true;
+    showToast('Invalid file', 'Please choose an .mp4 file.');
+    return;
+  }
+  if (f.size > maxUploadBytes) {
+    els.btnUpload.disabled = true;
+    showToast('File too large', `Maximum size is ${formatBytes(maxUploadBytes)} (selected ${formatBytes(f.size)}).`);
+    return;
+  }
+  els.btnUpload.disabled = false;
 }
 
 els.btnRefresh.addEventListener('click', refreshAll);
@@ -269,6 +322,10 @@ els.uploadForm.addEventListener('submit', async (e) => {
   if (!f) return;
   if (!String(f.name || '').toLowerCase().endsWith('.mp4')) {
     showToast('Invalid file', 'Please choose an .mp4 file.');
+    return;
+  }
+  if (f.size > maxUploadBytes) {
+    showToast('File too large', `Maximum size is ${formatBytes(maxUploadBytes)} (selected ${formatBytes(f.size)}).`);
     return;
   }
   await upload(f);

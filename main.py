@@ -35,7 +35,7 @@ VIDEOS_DIR = os.getenv("VIDEOS_DIR", "./videos")
 # via the host Docker daemon must reference *host* paths. Set HOST_VIDEOS_DIR to
 # the absolute host path of the videos directory (e.g. /home/you/rtsp-service/videos).
 HOST_VIDEOS_DIR = os.getenv("HOST_VIDEOS_DIR")
-MAX_UPLOAD_BYTES = int(os.getenv("MAX_UPLOAD_BYTES", str(500 * 1024 * 1024)))  # 500MB default
+MAX_UPLOAD_BYTES = int(os.getenv("MAX_UPLOAD_BYTES", str(5 * 1024 * 1024 * 1024)))  # 5GB default
 FFMPEG_IMAGE = os.getenv("FFMPEG_IMAGE", "cr.cynapse.ai/iop/ffmpeg:latest")
 FFMPEG_GPU_PROBE_CACHE_SECONDS = int(os.getenv("FFMPEG_GPU_PROBE_CACHE_SECONDS", "60"))
 FFMPEG_ENABLE_GPU = os.getenv("FFMPEG_ENABLE_GPU", "true").strip().lower() in {"1", "true", "yes", "on"}
@@ -354,6 +354,7 @@ async def root() -> Dict:
             "health": "/health",
             "videos": "/videos",
             "videos_upload": "/videos/upload",
+            "videos_delete": "/videos/{filename}",
             "streams": "/rtsp/streams",
             "deploy": "/rtsp/deploy/{file_video_name}",
             "stream_delete": "/rtsp/stream/{port}",
@@ -370,7 +371,11 @@ async def list_videos() -> Dict[str, Any]:
     if not os.path.exists(VIDEOS_DIR):
         os.makedirs(VIDEOS_DIR, exist_ok=True)
     videos = sorted([f for f in os.listdir(VIDEOS_DIR) if f.lower().endswith(".mp4")])
-    return {"videos": videos, "path": os.path.abspath(VIDEOS_DIR)}
+    return {
+        "videos": videos,
+        "path": os.path.abspath(VIDEOS_DIR),
+        "max_upload_bytes": MAX_UPLOAD_BYTES,
+    }
 
 @app.post("/videos/upload",
           summary="Upload Video",
@@ -416,6 +421,27 @@ async def upload_video(file: UploadFile = File(...)) -> Dict[str, Any]:
                 pass
 
     return {"filename": filename, "bytes": total}
+
+@app.delete("/videos/{filename}",
+            summary="Delete Video",
+            description="Delete an MP4 video from the videos directory",
+            response_description="Confirmation message")
+async def delete_video(filename: str) -> Dict[str, Any]:
+    # Treat the path parameter as a filename, not a filesystem path.
+    filename = sanitize_filename(filename)
+    if not filename.lower().endswith(".mp4"):
+        raise HTTPException(status_code=400, detail="Only MP4 files are supported")
+
+    dest_path = os.path.join(VIDEOS_DIR, filename)
+    if not os.path.isfile(dest_path):
+        raise HTTPException(status_code=404, detail=f"Video not found: {filename}")
+
+    try:
+        os.remove(dest_path)
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Delete failed: {str(e)}")
+
+    return {"message": f"Deleted {filename}", "filename": filename}
 
 @app.get("/rtsp/streams",
          summary="List Deployed RTSP Streams",
