@@ -1,4 +1,4 @@
-from fastapi import FastAPI, HTTPException, UploadFile, File
+from fastapi import FastAPI, HTTPException, UploadFile, File, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import FileResponse
@@ -15,8 +15,18 @@ from dotenv import load_dotenv
 # Load environment variables from .env file
 load_dotenv()
 
-# Get SERVER_IP from environment variable, default to localhost
-SERVER_IP = os.getenv('SERVER_IP', 'localhost')
+# Optional explicit override for the host advertised in stream URLs. When unset
+# (the default), the host is derived dynamically from each incoming request, so
+# the URLs always match whatever address the client used to reach this API and
+# we don't have to hard-code an IP that changes (e.g. via DHCP).
+SERVER_IP = os.getenv('SERVER_IP', '').strip()
+
+
+def resolve_server_host(request: Request) -> str:
+    """Host to advertise in rtsp/hls URLs: env override, else the request host."""
+    if SERVER_IP:
+        return SERVER_IP
+    return request.url.hostname or "localhost"
 
 STATIC_DIR = os.getenv("STATIC_DIR", "./static")
 VIDEOS_DIR = os.getenv("VIDEOS_DIR", "./videos")
@@ -411,7 +421,8 @@ async def upload_video(file: UploadFile = File(...)) -> Dict[str, Any]:
          summary="List Deployed RTSP Streams",
          description="List currently deployed RTSP streams derived from running MediaMTX containers",
          response_description="Deployed streams")
-async def list_streams() -> Dict[str, Any]:
+async def list_streams(request: Request) -> Dict[str, Any]:
+    server_host = resolve_server_host(request)
     client = get_docker_client()
     # Only list running containers so "deployed" = currently active (exited containers are not shown)
     mediamtx_containers = client.containers.list(all=False, filters={"name": "mediamtx-"})
@@ -431,8 +442,8 @@ async def list_streams() -> Dict[str, Any]:
             "file_video_name": file_video_name,
             "port": port,
             "codec": labels.get("rtsp.codec"),
-            "rtsp_url": f"rtsp://{SERVER_IP}:{port}/{stream_name}",
-            "hls_url": f"http://{SERVER_IP}:{port + 200}/{stream_name}",
+            "rtsp_url": f"rtsp://{server_host}:{port}/{stream_name}",
+            "hls_url": f"http://{server_host}:{port + 200}/{stream_name}",
             "api_port": port + 1000,
             "container_name": c.name,
             "status": c.status,
@@ -448,10 +459,12 @@ async def list_streams() -> Dict[str, Any]:
           description="Deploy an RTSP stream for the specified MP4 video file using MediaMTX and FFmpeg",
           response_description="Port number where RTSP stream is available")
 async def deploy_rtsp(
+    request: Request,
     file_video_name: str,
     port: Optional[int] = None,
     codec: str = "copy",
 ) -> Dict[str, Any]:
+    server_host = resolve_server_host(request)
     # Treat the path parameter as a filename, not a filesystem path.
     file_video_name = sanitize_filename(file_video_name)
     if not file_video_name.lower().endswith(".mp4"):
@@ -583,9 +596,9 @@ async def deploy_rtsp(
             "port": port,
             "stream_name": stream_name,
             "codec": codec,
-            "rtsp_url": f"rtsp://{SERVER_IP}:{port}/{stream_name}",
+            "rtsp_url": f"rtsp://{server_host}:{port}/{stream_name}",
             "api_port": port + 1000,
-            "hls_url": f"http://{SERVER_IP}:{port + 200}/{stream_name}",
+            "hls_url": f"http://{server_host}:{port + 200}/{stream_name}",
         }
 
     except docker.errors.APIError as e:
